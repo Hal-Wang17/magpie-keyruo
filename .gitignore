@@ -1,0 +1,16 @@
+.local/
+chatflowsai-turn-limits.json
+chatflowsai-groups.json
+chatflowsai-handoff/
+chatflowsai-telegram-checkin/
+*.session.json
+node_modules/
+.env
+.env.*
+.npmrc
+*.key
+*.pem
+*.log
+*.tgz
+plugin-auth.json
+PATCHES.md
