@@ -1,6 +1,6 @@
 {
   "name": "magpie-keyruo",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "KEY RUO 的 Magpie 供应商插件：浏览器、邮箱密码、API Key、网页令牌与 Telegram 会话登录，@keyruobot 每日签到领码并自动在 keyruo.com 兑换余额。",
   "type": "module",
   "main": "./index.mjs",

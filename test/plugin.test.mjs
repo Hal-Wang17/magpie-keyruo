@@ -434,3 +434,60 @@ test("parseSession 解析裸令牌与 JSON", () => {
   assert.equal(parseSession("tok-1", "ref-1").access_token, "tok-1")
   assert.throws(() => parseSession(""), /access_token/)
 })
+
+test("@keyruobot 返回 BOT_RESPONSE_TIMEOUT 时不锁死全天，机器人恢复后同日重试可正常领码兑换", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "keyruo-timeout-test-"))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const fixedNow = Date.parse("2026-12-22T02:30:00Z")
+  const serverSec = Math.floor(fixedNow / 1000)
+  let botOnline = false
+  let clicks = 0
+  let currentHistory = [{ id: menuMsg.id, incoming: { ...menuMsg, date: serverSec - 1000 } }]
+
+  const checker = telegramCheckin(directory, {
+    now: () => fixedNow,
+    timeoutMs: 80,
+    pollMs: 10,
+    connect: async () => ({
+      userId: "17",
+      serverTime: async () => serverSec,
+      history: async () => currentHistory,
+      click: async () => {
+        clicks++
+        if (!botOnline) {
+          throw Object.assign(new Error("A timeout occurred while fetching data from the bot."), {
+            errorMessage: "BOT_RESPONSE_TIMEOUT",
+            code: 400,
+          })
+        }
+        currentHistory = [
+          { id: 1300, incoming: { id: 1300, text: claimText, date: serverSec + 3, buttons: [] } },
+          ...currentHistory,
+        ]
+        return undefined
+      },
+      close: async () => {},
+    }),
+  })
+
+  const credentials = { apiId: 12345, apiHash: "a".repeat(32), session: packed(), userId: "17", proxy: "" }
+  const first = await checker.run(credentials, {
+    accountScope: "u1",
+    redeem: async () => ({ type: "balance", credit: 100 }),
+    redeemHistory: async () => [],
+  })
+  assert.equal(first.outcome, "failed")
+  assert.match(first.message, /BOT_RESPONSE_TIMEOUT/)
+  assert.equal(clicks, 1)
+
+  // Bot comes back online on the same day -> immediate retry succeeds instead of being locked until midnight!
+  botOnline = true
+  const second = await checker.run(credentials, {
+    accountScope: "u1",
+    redeem: async code => { assert.equal(code, sampleCode); return { type: "balance", credit: 100 } },
+    redeemHistory: async () => [],
+  })
+  assert.equal(second.outcome, "claimed")
+  assert.equal(second.credit, 100)
+  assert.equal(clicks, 2)
+})

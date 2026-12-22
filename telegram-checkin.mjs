@@ -68,7 +68,7 @@ async function load(file) {
       state?.version !== 1 ||
       !Number.isSafeInteger(state.until) ||
       state.until <= 0 ||
-      !["pending_bot", "pending_redeem", "claimed", "already", "failed", "limited"].includes(state.result)
+      !["pending_bot", "pending_redeem", "claimed", "already", "bot_timeout", "failed", "limited"].includes(state.result)
     ) {
       throw new Error()
     }
@@ -97,7 +97,8 @@ async function store(file, state) {
 
 function held(state, now) {
   if (!state || state.until <= now) return undefined
-  if (state.result === "pending_redeem") return undefined
+  // Allow live chat-history inspection/recovery for pending_redeem, bot_timeout, or legacy failed states
+  if (state.result === "pending_redeem" || state.result === "bot_timeout" || state.result === "failed") return undefined
   if (state.result === "claimed" || state.result === "already") {
     return {
       outcome: "done",
@@ -109,6 +110,11 @@ function held(state, now) {
   if (state.result === "limited") return { outcome: "inactive", until: state.until, message: "Telegram 限流，等待下次签到" }
   return { outcome: "failed", until: state.until, message: "上一轮签到状态未确认，今日不会重复点击" }
 }
+
+const isBotTimeoutError = error =>
+  error?.errorMessage === "BOT_RESPONSE_TIMEOUT" ||
+  error?.constructor?.name === "BotResponseTimeoutError" ||
+  /BOT_RESPONSE_TIMEOUT/i.test(String(error?.message ?? ""))
 
 function findMenu(rows) {
   return rows
@@ -328,9 +334,18 @@ export function telegramCheckin(
       prepared = until
       signal.throwIfAborted()
 
-      const callbackToast = await connection.click(menu.id)
+      let callbackToast
+      let callbackTimedOut = false
+      try {
+        callbackToast = await connection.click(menu.id)
+      } catch (error) {
+        if (!isBotTimeoutError(error)) throw error
+        callbackTimedOut = true
+      }
+
       let confirmed = parseBotReply(callbackToast)
-      while (!confirmed) {
+      const waitDeadline = callbackTimedOut ? Date.now() + Math.min(8_000, timeoutMs) : Infinity
+      while (!confirmed && Date.now() < waitDeadline) {
         const rows = await connection.history()
         confirmed = findDayReply(rows, dayStartSec, floor)
         if (!confirmed && typeof connection.edited === "function") {
@@ -339,7 +354,17 @@ export function telegramCheckin(
             confirmed = parseBotReply(edited.text)
           }
         }
-        if (!confirmed) await wait(pollMs, undefined, { signal })
+        if (!confirmed && Date.now() < waitDeadline) await wait(pollMs, undefined, { signal })
+      }
+
+      if (!confirmed) {
+        const retryAt = now() + RETRY
+        await store(file, { until: retryAt, result: "bot_timeout" }).catch(() => {})
+        return {
+          outcome: "failed",
+          until: retryAt,
+          message: "@keyruobot 机器人当前无响应（BOT_RESPONSE_TIMEOUT），请稍后重试",
+        }
       }
 
       if (confirmed.kind === "already") {
@@ -393,8 +418,13 @@ export function telegramCheckin(
     },
     async status(credentials, accountScope = "") {
       const state = await load(fileOf(credentials, accountScope))
-      if (state && state.until > now() && state.result === "pending_redeem") {
-        return { message: "已领兑换码，待自动兑换入账", until: now() + RETRY }
+      if (state && state.until > now()) {
+        if (state.result === "pending_redeem") {
+          return { message: "已领兑换码，待自动兑换入账", until: now() + RETRY }
+        }
+        if (state.result === "bot_timeout" || state.result === "failed") {
+          return { message: "@keyruobot 暂未响应，待重试", until: Math.min(state.until, now() + RETRY) }
+        }
       }
       return held(state, now()) ?? { message: "已连接 @keyruobot，今日可签到兑换", resetsAt: shanghaiDay(now()).resetsAt }
     },
