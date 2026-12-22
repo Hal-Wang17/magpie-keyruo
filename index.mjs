@@ -295,11 +295,18 @@ export const KeyruoPlugin = async (input = {}, options = {}) => {
           aside: true,
         })
       }
-      if (profileValue?.dedicatedBalance !== undefined) {
+      const hasDedicatedGroup = Boolean(auth.metadata?.groups?.some(item => item.source === "dedicated"))
+      if (profileValue?.dedicatedBalance !== undefined && (profileValue.dedicatedBalance > 0 || hasDedicatedGroup)) {
         const dedicatedModels = Object.entries(auth.metadata?.modelGroups ?? {}).filter(([, group]) =>
-          auth.metadata.groups.some(item => item.id === group && item.source === "dedicated")).map(([model]) => model)
-        windows[0].notModels = dedicatedModels
-        windows.push({ name: "专属额度", balance: profileValue.dedicatedBalance, unit: "USD", models: dedicatedModels })
+          auth.metadata?.groups?.some(item => item.id === group && item.source === "dedicated")).map(([model]) => model)
+        if (dedicatedModels.length) windows[0].notModels = dedicatedModels
+        windows.push({
+          name: "专属额度",
+          balance: profileValue.dedicatedBalance,
+          unit: "USD",
+          models: dedicatedModels,
+          ...(!dedicatedModels.length ? { aside: true } : {}),
+        })
       }
       const accountScope = String(auth.metadata?.userId ?? auth.accountId ?? scopeOf(auth))
       if (!auth.panelToken) {

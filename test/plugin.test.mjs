@@ -226,6 +226,7 @@ test("端到端插件验证：网站 keyruo.com 与 API 网关 api.keyruo.com �
   t.after(() => rm(directory, { recursive: true, force: true }))
 
   let balance = 50
+  let dedicatedBalance = 0
   const redeemedCodes = []
   const panelCalls = []
   const apiCalls = []
@@ -263,7 +264,7 @@ test("端到端插件验证：网站 keyruo.com 与 API 网关 api.keyruo.com �
       }))
     }
     if (url.pathname === "/api/v1/auth/me") {
-      return res.end(JSON.stringify({ code: 0, data: { id: 42, email: "user@keyruo.test", balance } }))
+      return res.end(JSON.stringify({ code: 0, data: { id: 42, email: "user@keyruo.test", balance, dedicated_balance: dedicatedBalance } }))
     }
     if (url.pathname === "/api/v1/groups/available") {
       return res.end(JSON.stringify({
@@ -427,7 +428,12 @@ test("端到端插件验证：网站 keyruo.com 与 API 网关 api.keyruo.com �
 
   const usageCard = await plugin.auth.usage(async () => savedAuth)
   assert.equal(usageCard.balance, "150.00 USD")
+  assert.equal(usageCard.windows.find(w => w.name === "专属额度"), undefined)
   assert.match(usageCard.windows.find(w => w.name === "Telegram 签到").display, /今日已签到并完成兑换/)
+
+  dedicatedBalance = 25
+  const usageWithDedicated = await plugin.auth.usage(async () => savedAuth)
+  assert.equal(usageWithDedicated.windows.find(w => w.name === "专属额度")?.balance, 25)
 })
 
 test("parseSession 解析裸令牌与 JSON", () => {
