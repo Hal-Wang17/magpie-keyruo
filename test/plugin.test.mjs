@@ -435,7 +435,7 @@ test("parseSession 解析裸令牌与 JSON", () => {
   assert.throws(() => parseSession(""), /access_token/)
 })
 
-test("@keyruobot 返回 BOT_RESPONSE_TIMEOUT 时不锁死全天，机器人恢复后同日重试可正常领码兑换", async t => {
+test("@keyruobot 返回 BOT_RESPONSE_TIMEOUT 时自动重试一次且持续离线不锁死全天，恢复后同日可正常领码兑换", async t => {
   const directory = await mkdtemp(join(tmpdir(), "keyruo-timeout-test-"))
   t.after(() => rm(directory, { recursive: true, force: true }))
   const fixedNow = Date.parse("2026-12-22T02:30:00Z")
@@ -446,7 +446,7 @@ test("@keyruobot 返回 BOT_RESPONSE_TIMEOUT 时不锁死全天，机器人恢�
 
   const checker = telegramCheckin(directory, {
     now: () => fixedNow,
-    timeoutMs: 80,
+    timeoutMs: 120,
     pollMs: 10,
     connect: async () => ({
       userId: "17",
@@ -478,7 +478,7 @@ test("@keyruobot 返回 BOT_RESPONSE_TIMEOUT 时不锁死全天，机器人恢�
   })
   assert.equal(first.outcome, "failed")
   assert.match(first.message, /BOT_RESPONSE_TIMEOUT/)
-  assert.equal(clicks, 1)
+  assert.equal(clicks, 2)
 
   // Bot comes back online on the same day -> immediate retry succeeds instead of being locked until midnight!
   botOnline = true
@@ -489,5 +489,75 @@ test("@keyruobot 返回 BOT_RESPONSE_TIMEOUT 时不锁死全天，机器人恢�
   })
   assert.equal(second.outcome, "claimed")
   assert.equal(second.credit, 100)
+  assert.equal(clicks, 3)
+})
+
+test("单次瞬时 BOT_RESPONSE_TIMEOUT 同轮自动补点成功；手机端重复点击产生「已签到」时仍优先兑换当日兑换码", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "keyruo-transient-test-"))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const fixedNow = Date.parse("2026-12-22T03:15:00Z")
+  const serverSec = Math.floor(fixedNow / 1000)
+  let clicks = 0
+  let currentHistory = [{ id: menuMsg.id, incoming: { ...menuMsg, date: serverSec - 500 } }]
+
+  const checker = telegramCheckin(directory, {
+    now: () => fixedNow,
+    timeoutMs: 200,
+    pollMs: 10,
+    connect: async () => ({
+      userId: "17",
+      serverTime: async () => serverSec,
+      history: async () => currentHistory,
+      click: async () => {
+        clicks++
+        if (clicks === 1) {
+          throw Object.assign(new Error("timeout"), { errorMessage: "BOT_RESPONSE_TIMEOUT", code: 400 })
+        }
+        currentHistory = [
+          { id: 1400, incoming: { id: 1400, text: claimText, date: serverSec + 2, buttons: [] } },
+          ...currentHistory,
+        ]
+        return ""
+      },
+      close: async () => {},
+    }),
+  })
+
+  const credentials = { apiId: 12345, apiHash: "a".repeat(32), session: packed(), userId: "17", proxy: "" }
+  const res = await checker.run(credentials, {
+    accountScope: "u-transient",
+    redeem: async code => { assert.equal(code, sampleCode); return { type: "balance", credit: 100 } },
+    redeemHistory: async () => [],
+  })
+  assert.equal(res.outcome, "claimed")
   assert.equal(clicks, 2)
+
+  // Phone user clicked twice: newer message is alreadyText, older message on the same day has claimText!
+  const dualHistory = [
+    { id: 1502, incoming: { id: 1502, text: alreadyText, date: serverSec + 20, buttons: [] } },
+    { id: 1501, incoming: { id: 1501, text: claimText, date: serverSec + 10, buttons: [] } },
+    { id: menuMsg.id, incoming: { ...menuMsg, date: serverSec - 500 } },
+  ]
+  let dualClicks = 0
+  let dualRedeems = 0
+  const dualChecker = telegramCheckin(directory, {
+    now: () => fixedNow,
+    timeoutMs: 120,
+    pollMs: 10,
+    connect: async () => ({
+      userId: "17",
+      serverTime: async () => serverSec,
+      history: async () => dualHistory,
+      click: async () => { dualClicks++; return "" },
+      close: async () => {},
+    }),
+  })
+  const dualRes = await dualChecker.run(credentials, {
+    accountScope: "u-dual",
+    redeem: async code => { dualRedeems++; assert.equal(code, sampleCode); return { type: "balance", credit: 100 } },
+    redeemHistory: async () => [],
+  })
+  assert.equal(dualRes.outcome, "claimed")
+  assert.equal(dualClicks, 0)
+  assert.equal(dualRedeems, 1)
 })

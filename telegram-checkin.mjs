@@ -10,8 +10,14 @@ const RETRY = 10 * 60_000
 const CODE_HEX = /^[0-9a-f]{32}$/i
 const CLAIM_RECEIPT =
   /^签到成功！\+((?:0|[1-9][0-9]{0,8})) 积分（连续 ([1-9][0-9]{0,5}) 天）\s+你的 \d+ 积分兑换码：\s*([0-9a-f]{32})\b/iu
-const ALREADY_RECEIPT = /^今天已经签到过了，明天再来。(?:\s*当前连续签到：(\d+)\s*天)?$/u
+const ALREADY_RECEIPT = /^今天已经签到过了，明天再来[。！!]?(?:\s*当前连续签到：(\d+)\s*天)?$/u
 const matchesCheckinButton = button => /每日签到/.test(button.label) && button.data === "636865636b696e"
+const sanitizeBotNotice = text =>
+  String(text ?? "")
+    .replace(/[0-9a-f]{32}/gi, "<已脱敏>")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 120)
 
 export function shanghaiDay(ms = Date.now()) {
   const shifted = new Date(ms + SHANGHAI_OFFSET)
@@ -129,11 +135,14 @@ function findDayReply(rows, dayStartSec, minId = 0) {
     .map(row => row.incoming)
     .filter(item => item && item.id > minId && Number.isSafeInteger(item.date) && item.date >= dayStartSec)
     .sort((a, b) => b.id - a.id)
+  let fallbackAlready
   for (const item of incoming) {
     const parsed = parseBotReply(item.text)
-    if (parsed) return { messageId: item.id, ...parsed }
+    if (!parsed) continue
+    if (parsed.kind === "claimed") return { messageId: item.id, ...parsed }
+    fallbackAlready ??= { messageId: item.id, ...parsed }
   }
-  return undefined
+  return fallbackAlready
 }
 
 async function historyMatchesCode(fetchHistory, code) {
@@ -154,7 +163,7 @@ async function historyMatchesCode(fetchHistory, code) {
 
 export function telegramCheckin(
   directory,
-  { connect = telegramTransport, now = Date.now, timeoutMs = 45_000, pollMs = 1_500 } = {},
+  { connect = telegramTransport, now = Date.now, timeoutMs = 45_000, pollMs = 1_500, maxAttempts = 2 } = {},
 ) {
   const root = directory && join(directory, "keyruo-telegram-checkin")
   const active = new Map()
@@ -329,36 +338,65 @@ export function telegramCheckin(
         return { outcome: "ineligible", until: now() + RETRY, message: "请先在 Telegram 私聊 @keyruobot 发送 /start 打开「✅ 每日签到」菜单" }
       }
 
+      const hardDeadline = Date.now() + timeoutMs
+      const remainingMs = () => hardDeadline - Date.now()
+
       signal.throwIfAborted()
       await store(file, { until, result: "pending_bot" })
       prepared = until
       signal.throwIfAborted()
 
-      let callbackToast
+      let confirmed
       let callbackTimedOut = false
-      try {
-        callbackToast = await connection.click(menu.id)
-      } catch (error) {
-        if (!isBotTimeoutError(error)) throw error
-        callbackTimedOut = true
-      }
+      let unrecognizedToast = ""
+      const totalAttempts = Math.max(1, maxAttempts)
 
-      let confirmed = parseBotReply(callbackToast)
-      const waitDeadline = callbackTimedOut ? Date.now() + Math.min(8_000, Math.floor(timeoutMs / 2)) : Infinity
-      try {
-        while (!confirmed && Date.now() < waitDeadline && !signal.aborted) {
-          const rows = await connection.history()
-          confirmed = findDayReply(rows, dayStartSec, floor)
-          if (!confirmed && typeof connection.edited === "function") {
-            const edited = await connection.edited(menu.id)
-            if (edited?.id === menu.id && edited.text !== menu.text && Number.isSafeInteger(edited.editedAt) && edited.editedAt >= serverSec) {
-              confirmed = parseBotReply(edited.text)
-            }
-          }
-          if (!confirmed && Date.now() < waitDeadline) await wait(pollMs, undefined, { signal })
+      for (let attempt = 1; attempt <= totalAttempts && !confirmed && !signal.aborted; attempt++) {
+        if (attempt > 1) {
+          const latestRows = await connection.history()
+          confirmed = findDayReply(latestRows, dayStartSec, 0)
+          if (confirmed) break
+          menu = findMenu(latestRows) ?? menu
+          if (remainingMs() <= pollMs * 2) break
         }
-      } catch (pollError) {
-        if (!callbackTimedOut && pollError?.name !== "AbortError") throw pollError
+
+        let callbackToast
+        callbackTimedOut = false
+        try {
+          callbackToast = await connection.click(menu.id)
+        } catch (error) {
+          if (!isBotTimeoutError(error)) throw error
+          callbackTimedOut = true
+        }
+
+        confirmed = parseBotReply(callbackToast)
+        const rawToast = typeof callbackToast === "string" ? callbackToast.trim() : ""
+        if (!confirmed && rawToast) unrecognizedToast = sanitizeBotNotice(rawToast)
+
+        const reserveRatio = attempt < totalAttempts ? 0.45 : 1
+        const budgetSlice = attempt < totalAttempts
+          ? Math.floor(remainingMs() * reserveRatio)
+          : Math.max(0, remainingMs() - Math.min(pollMs, 250))
+        const capMs = unrecognizedToast ? 3_000 : callbackTimedOut ? 5_000 : 12_000
+        const waitDeadline = Date.now() + Math.max(0, Math.min(capMs, budgetSlice))
+
+        try {
+          while (!confirmed && Date.now() < waitDeadline && !signal.aborted) {
+            const rows = await connection.history()
+            confirmed = findDayReply(rows, dayStartSec, 0)
+            if (!confirmed && typeof connection.edited === "function") {
+              const edited = await connection.edited(menu.id)
+              if (edited?.id === menu.id && edited.text !== menu.text && Number.isSafeInteger(edited.editedAt) && edited.editedAt >= serverSec) {
+                confirmed = parseBotReply(edited.text)
+              }
+            }
+            if (!confirmed && Date.now() < waitDeadline) await wait(pollMs, undefined, { signal })
+          }
+        } catch (pollError) {
+          if (!callbackTimedOut && pollError?.name !== "AbortError") throw pollError
+        }
+
+        if (unrecognizedToast && !confirmed) break
       }
 
       if (!confirmed) {
@@ -367,9 +405,11 @@ export function telegramCheckin(
         return {
           outcome: "failed",
           until: retryAt,
-          message: callbackTimedOut
-            ? "@keyruobot 机器人当前无响应（BOT_RESPONSE_TIMEOUT），请稍后重试"
-            : "@keyruobot 签到未在超时前收到机器人回复，请稍后重试",
+          message: unrecognizedToast
+            ? `@keyruobot 返回提示：${unrecognizedToast}`
+            : callbackTimedOut
+              ? "@keyruobot 机器人当前无响应（BOT_RESPONSE_TIMEOUT），请稍后重试"
+              : "@keyruobot 签到未在超时前收到机器人回复，请稍后重试",
         }
       }
 
