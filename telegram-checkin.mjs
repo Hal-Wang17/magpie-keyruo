@@ -344,17 +344,21 @@ export function telegramCheckin(
       }
 
       let confirmed = parseBotReply(callbackToast)
-      const waitDeadline = callbackTimedOut ? Date.now() + Math.min(8_000, timeoutMs) : Infinity
-      while (!confirmed && Date.now() < waitDeadline) {
-        const rows = await connection.history()
-        confirmed = findDayReply(rows, dayStartSec, floor)
-        if (!confirmed && typeof connection.edited === "function") {
-          const edited = await connection.edited(menu.id)
-          if (edited?.id === menu.id && edited.text !== menu.text && Number.isSafeInteger(edited.editedAt) && edited.editedAt >= serverSec) {
-            confirmed = parseBotReply(edited.text)
+      const waitDeadline = callbackTimedOut ? Date.now() + Math.min(8_000, Math.floor(timeoutMs / 2)) : Infinity
+      try {
+        while (!confirmed && Date.now() < waitDeadline && !signal.aborted) {
+          const rows = await connection.history()
+          confirmed = findDayReply(rows, dayStartSec, floor)
+          if (!confirmed && typeof connection.edited === "function") {
+            const edited = await connection.edited(menu.id)
+            if (edited?.id === menu.id && edited.text !== menu.text && Number.isSafeInteger(edited.editedAt) && edited.editedAt >= serverSec) {
+              confirmed = parseBotReply(edited.text)
+            }
           }
+          if (!confirmed && Date.now() < waitDeadline) await wait(pollMs, undefined, { signal })
         }
-        if (!confirmed && Date.now() < waitDeadline) await wait(pollMs, undefined, { signal })
+      } catch (pollError) {
+        if (!callbackTimedOut && pollError?.name !== "AbortError") throw pollError
       }
 
       if (!confirmed) {
@@ -363,7 +367,9 @@ export function telegramCheckin(
         return {
           outcome: "failed",
           until: retryAt,
-          message: "@keyruobot 机器人当前无响应（BOT_RESPONSE_TIMEOUT），请稍后重试",
+          message: callbackTimedOut
+            ? "@keyruobot 机器人当前无响应（BOT_RESPONSE_TIMEOUT），请稍后重试"
+            : "@keyruobot 签到未在超时前收到机器人回复，请稍后重试",
         }
       }
 
