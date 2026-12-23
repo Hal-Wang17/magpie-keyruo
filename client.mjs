@@ -85,12 +85,14 @@ export function siteClient(panelBase, baseUrl, userAgent) {
       const value = await panel("/groups/available", { token, signal })
       if (!Array.isArray(value) || value.some(group => !Number.isSafeInteger(group.id) || group.id < 1 ||
           typeof group.name !== "string" || !Number.isFinite(Number(group.rate_multiplier)))) throw new Error("KEY RUO 分组列表格式异常")
-      return value.filter(group => group.status === "active" && (!group.platform || group.platform === "openai")).map(group => ({
+      return value.filter(group => group.status === "active" &&
+        (!group.platform || ["openai", "anthropic", "gemini"].includes(String(group.platform).toLowerCase()))).map(group => ({
         id: group.id,
         name: group.name,
         rate: Number(group.rate_multiplier),
         maxEffort: group.max_reasoning_effort,
         source: group.balance_source ?? "wallet",
+        ...(group.platform ? { platform: String(group.platform).toLowerCase() } : {}),
       }))
     },
     async keys(token, signal) {

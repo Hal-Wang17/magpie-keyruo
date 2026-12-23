@@ -54,3 +54,10 @@ node --test test/*.test.mjs
 ## 许可
 
 [MIT](LICENSE)
+
+## 模型家族与原生协议
+
+- 自动纳入 `openai`（如 `gpt专线`）、`anthropic`（如 `claude专线`）、`gemini` 平台分组，并按模型 ID 路由到对应分组密钥。
+- `claude-*` 走 Anthropic 原生 `@ai-sdk/anthropic`（`/v1/messages`），自动携带 `x-api-key`、`anthropic-version` 及 Claude Code 客户端标识（`user-agent: claude-cli/...` 与 Claude Code system 标识，以通过站点客户端门禁）。
+- `gemini-*` 走 Google 原生 `@ai-sdk/google`（`/v1beta/models/<id>:streamGenerateContent`）。
+- `gpt-*` / `codex-*` 及因上游关闭 `/v1/chat/completions` 的其他模型统一走 OpenAI Responses（`/v1/responses`），自动附带 Codex 客户端标识。
